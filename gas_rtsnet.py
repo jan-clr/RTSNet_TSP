@@ -119,6 +119,7 @@ class GasRTSNet(GasKalmanNet):
         pid_lowpass=False,
         rts_lag=None,
         use_log_energy=False,
+        grad_checkpoint_steps=0,
     ):
         super().__init__(
             config=config,
@@ -138,6 +139,7 @@ class GasRTSNet(GasKalmanNet):
             pre_tanh_scale=pre_tanh_scale,
             pid_lowpass=pid_lowpass,
             use_log_energy=use_log_energy,
+            grad_checkpoint_steps=grad_checkpoint_steps,
         )
         self.in_mult_rts = int(in_mult_rts)
         self.out_mult_rts = int(out_mult_rts)
@@ -366,30 +368,41 @@ class GasRTSNet(GasKalmanNet):
             B, m, _ = x_filt.shape
             orig_bs = self.batch_size
             n_full = T - d
-            chunk_w = 250
+            use_gc = bool(self.training and getattr(self, "grad_checkpoint_steps", 0) > 0)
+            chunk_w = min(250, max(25, int(self.grad_checkpoint_steps))) if use_gc else 250
             smooth_chunks = []
 
+            def _run_bw_chunk(x_filt_slice, W_len):
+                self.batch_size = B * W_len
+                self.init_hidden_RTSNet()
+                x_term = x_filt_slice[:, :, d : W_len + d].permute(0, 2, 1).reshape(B * W_len, m, 1)
+                self.InitBackward(x_term)
+                s_next2 = None
+                x_s = x_term
+                for j in range(d):
+                    tau_start = d - 1 - j
+                    tau_end = W_len + d - 1 - j
+                    x_tau = x_filt_slice[:, :, tau_start:tau_end].permute(0, 2, 1).reshape(B * W_len, m, 1)
+                    x_tau_p1 = x_filt_slice[:, :, tau_start + 1 : tau_end + 1].permute(0, 2, 1).reshape(B * W_len, m, 1)
+                    prev_s = self.s_m1x_nexttime
+                    x_s = self.RTSNet_step(x_tau, x_tau_p1, s_next2)
+                    s_next2 = prev_s
+                return x_s.reshape(B, W_len, m).permute(0, 2, 1)
+
             try:
-                for t0 in range(0, n_full, chunk_w):
-                    t1 = min(n_full, t0 + chunk_w)
-                    W = t1 - t0
-                    self.batch_size = B * W
-                    self.init_hidden_RTSNet()
-
-                    x_term = x_filt[:, :, t0 + d : t1 + d].permute(0, 2, 1).reshape(B * W, m, 1)
-                    self.InitBackward(x_term)
-                    s_next2 = None
-                    x_s = x_term
-                    for j in range(d):
-                        tau_start = t0 + d - 1 - j
-                        tau_end = t1 + d - 1 - j
-                        x_tau = x_filt[:, :, tau_start:tau_end].permute(0, 2, 1).reshape(B * W, m, 1)
-                        x_tau_p1 = x_filt[:, :, tau_start + 1 : tau_end + 1].permute(0, 2, 1).reshape(B * W, m, 1)
-                        prev_s = self.s_m1x_nexttime
-                        x_s = self.RTSNet_step(x_tau, x_tau_p1, s_next2)
-                        s_next2 = prev_s
-
-                    smooth_chunks.append(x_s.reshape(B, W, m).permute(0, 2, 1))
+                if use_gc:
+                    from torch.utils.checkpoint import checkpoint
+                    for t0 in range(0, n_full, chunk_w):
+                        t1 = min(n_full, t0 + chunk_w)
+                        W = t1 - t0
+                        x_slice = x_filt[:, :, t0 : t1 + d]
+                        smooth_chunks.append(checkpoint(_run_bw_chunk, x_slice, W, use_reentrant=False))
+                else:
+                    for t0 in range(0, n_full, chunk_w):
+                        t1 = min(n_full, t0 + chunk_w)
+                        W = t1 - t0
+                        x_slice = x_filt[:, :, t0 : t1 + d]
+                        smooth_chunks.append(_run_bw_chunk(x_slice, W))
             finally:
                 self.batch_size = orig_bs
 
